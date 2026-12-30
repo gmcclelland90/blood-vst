@@ -1,0 +1,45 @@
+namespace vst3_win
+
+priv fn byte_of(u: Uid, i: u64) -> u64 {
+    if i < 8 { (u.lo >> (i * 8)) & 0xFF } else { (u.hi >> ((i - 8) * 8)) & 0xFF }
+}
+
+test "tuid bytes follow the windows GUID layout" {
+    // {E831FF31-F2D5-4301-928E-BBEE25697802} as stored in memory.
+    let want: [u64; 16] = [0x31, 0xFF, 0x31, 0xE8, 0xD5, 0xF2, 0x01, 0x43, 0x92, 0x8E, 0xBB, 0xEE, 0x25, 0x69, 0x78, 0x02]
+    let got = iid_icomponent()
+    for i in 0..16u64 {
+        assert byte_of(got, i) == want[i]
+    }
+    assert byte_of(iid_funknown(), 8) == 0xC0
+    assert byte_of(iid_funknown(), 15) == 0x46
+}
+
+test "tresult codes are Windows HRESULTs" {
+    assert hresult_hex(NO_INTERFACE) == "80004002"
+    assert hresult_hex(INVALID_ARGUMENT) == "80070057"
+    assert hresult_hex(NOT_IMPLEMENTED) == "80004001"
+}
+
+priv fn hresult_hex(v: i32) -> str {
+    let wide = v.to_i64() + 0x1_0000_0000
+    let bits = wide.to_u64()
+    let out = ""
+    for i in 0..8u64 {
+        let nibble = (bits >> ((7 - i) * 4)) & 0xF
+        let digits = "0123456789ABCDEF"
+        out.push(digits[nibble..nibble + 1])
+    }
+    out
+}
+
+test "abi struct sizes match the x86-64 SDK" {
+    assert std.mem.size_of<vst3_sys.PFactoryInfo>() == 452
+    assert std.mem.size_of<vst3_sys.PClassInfo>() == 116
+    assert std.mem.size_of<vst3_sys.PClassInfo2>() == 440
+    assert std.mem.size_of<vst3_sys.BusInfo>() == 276
+    assert std.mem.size_of<vst3_sys.ProcessSetup>() == 24
+    assert std.mem.size_of<vst3_sys.AudioBusBuffers>() == 24
+    assert std.mem.size_of<vst3_sys.ProcessData>() == 80
+    assert std.mem.size_of<vst3_sys.ParameterInfo>() == 792
+}

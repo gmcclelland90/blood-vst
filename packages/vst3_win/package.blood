@@ -1,0 +1,49 @@
+Package {
+    name: "vst3_win"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "vst3_sys", source: .Path { path: "../vst3_sys" }, allow_ffi: true }
+        Dep { name: "vst3", source: .Path { path: "../vst3" } }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "@indirect",
+            "bvst_*",
+            "calloc",
+            "free",
+            "AcquireSRWLockExclusive",
+            "ReleaseSRWLockExclusive",
+            "GetModuleHandleExW",
+            "RegisterClassExW",
+            "CreateWindowExW",
+            "DestroyWindow",
+            "DefWindowProcW",
+            "SetWindowLongPtrW",
+            "GetWindowLongPtrW",
+            "SetTimer",
+            "KillTimer",
+            "SetCapture",
+            "ReleaseCapture",
+            "InvalidateRect",
+            "BeginPaint",
+            "EndPaint",
+            "FillRect",
+            "DrawTextW",
+            "LoadCursorW",
+            "GetDpiForSystem",
+            "CreateSolidBrush",
+            "DeleteObject",
+            "SelectObject",
+            "SetBkMode",
+            "SetTextColor",
+            "CreateFontW",
+            "CreateCompatibleDC",
+            "CreateCompatibleBitmap",
+            "DeleteDC",
+            "BitBlt",
+        ]
+        windows: Link {
+            libs: ["user32", "gdi32"]
+        }
+    }
+}

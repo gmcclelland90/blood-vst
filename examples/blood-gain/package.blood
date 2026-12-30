@@ -1,0 +1,18 @@
+Package {
+    name: "blood_gain"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "vst3_win", source: .Path { path: "../../packages/vst3_win" }, allow_ffi: true }
+        Dep { name: "vst3_sys", source: .Path { path: "../../packages/vst3_sys" }, allow_ffi: true }
+        Dep { name: "vst3", source: .Path { path: "../../packages/vst3" } }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "InitDll",
+            "ExitDll",
+            "GetPluginFactory",
+            "GetModuleHandleExW",
+            "blood_gain_*",
+        ]
+    }
+}

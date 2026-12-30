@@ -1,0 +1,886 @@
+/// Pure-Blood VST3 COM objects for Windows x86-64: the plugin factory and a single-component
+/// effect (`IComponent` + `IAudioProcessor` + `IEditController` + `IProcessContextRequirements`).
+/// No C or C++ wrapper: every vtable slot is an `@c_fn`, every object is one `calloc` block, and
+/// host interfaces are called through `@indirect`.
+///
+/// A plugin supplies a flat [[PluginDesc]], its [[ParamDesc]] list (ids must equal indexes) and
+/// the address of its DSP function, `fn(in_l, in_r, out_l, out_r, frames, params, state)`:
+///   - channel arguments are `f32*` addresses, `0` when the host gave no buffer (or a silent one);
+///   - `params` points at normalized `f32` values, one per parameter;
+///   - `state` points at [[DSP_STATE_SLOTS]] `f32`s, zeroed on creation and on each activation.
+namespace vst3_win
+
+pub const MAX_PARAMS: u64 = 16
+pub const DSP_STATE_SLOTS: u64 = 16
+
+@repr(C) @derive(Copy)
+pub struct PluginDesc {
+    pub cid_lo: u64
+    pub cid_hi: u64
+    pub process_fp: u64
+    pub param_count: u32
+    pub name: [u8; 64]
+    pub vendor: [u8; 64]
+    pub url: [u8; 256]
+    pub email: [u8; 128]
+    pub sub_categories: [u8; 128]
+    pub version: [u8; 64]
+}
+
+/// One linear parameter: the host sees `[0, 1]`, the display shows `[min, max]`.
+@repr(C) @derive(Copy)
+pub struct ParamDesc {
+    pub info: vst3_sys.ParameterInfo
+    pub min: f64
+    pub max: f64
+    pub decimals: u32
+}
+
+// Instance block offsets (bytes). Slots 0..32 hold the four vtable pointers.
+priv const I_COMP: u64 = 0
+priv const I_PROC: u64 = 8
+priv const I_CTRL: u64 = 16
+priv const I_REQ: u64 = 24
+priv const I_LOCK: u64 = 32
+priv const I_REFS: u64 = 40
+priv const I_HANDLER: u64 = 48
+priv const I_PARAMS: u64 = 64     // 16 * f32
+priv const I_DSP: u64 = 128       // 16 * f32
+priv const I_PT_OFFSET: u64 = 192 // audio-thread scratch: int32 sample offset
+priv const I_PT_VALUE: u64 = 200  // audio-thread scratch: double value
+priv const I_IO_COUNT: u64 = 208  // main-thread scratch: int32 byte count
+priv const I_IO_BUF: u64 = 216
+priv const IO_BUF_LEN: u64 = 512
+priv const I_DESC: u64 = 728
+
+// Factory block offsets.
+priv const F_LOCK: u64 = 8
+priv const F_REFS: u64 = 16
+priv const F_DESC: u64 = 24
+
+priv const VT_FACTORY: u64 = 10
+priv const VT_COMP: u64 = 14
+priv const VT_PROC: u64 = 11
+priv const VT_CTRL: u64 = 18
+priv const VT_REQ: u64 = 4
+
+extern service Crt {
+    fn calloc(n: u64, size: u64) -> u64 = "calloc"
+    fn free(p: u64) = "free"
+}
+
+extern service Win {
+    fn lock(srw: u64) = "AcquireSRWLockExclusive"
+    fn unlock(srw: u64) = "ReleaseSRWLockExclusive"
+}
+
+extern service Host {
+    @indirect fn ref_op(fp: u64, this: u64) -> u32
+    @indirect fn i32_0(fp: u64, this: u64) -> i32
+    @indirect fn ptr_i32(fp: u64, this: u64, index: i32) -> u64
+    @indirect fn get_point(fp: u64, this: u64, index: i32, out_offset: u64, out_value: u64) -> i32
+    @indirect fn stream_io(fp: u64, this: u64, buf: u64, num_bytes: i32, out_done: u64) -> i32
+    @indirect fn edit(fp: u64, this: u64, id: u32) -> i32
+    @indirect fn perform_edit(fp: u64, this: u64, id: u32, value: f64) -> i32
+    @indirect fn dsp(fp: u64, in_l: u64, in_r: u64, out_l: u64, out_r: u64, frames: u32, params: u64, state: u64)
+}
+
+// ---------------------------------------------------------------------------
+// Raw memory helpers
+// ---------------------------------------------------------------------------
+
+priv fn peek<T: std.Copy>(addr: u64) -> T needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<T>(addr).read()
+}
+
+priv fn poke<T: std.Copy>(addr: u64, move value: T) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<T>(addr).write(move value)
+}
+
+/// Address of method `slot` in the vtable of the COM object at `obj`.
+priv fn vfn(obj: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    peek<u64>(peek<u64>(obj) + slot * 8)
+}
+
+/// Copies a NUL-terminated ASCII field into a NUL-terminated UTF-16 field of `cap` units.
+priv fn widen(src: u64, dst: u64, cap: u64) needs { std.Unsafe } {
+    let n: u64 = 0
+    while n + 1 < cap {
+        let b = peek<u8>(src + n)
+        if b == 0 { break }
+        poke<u16>(dst + n * 2, b.to_u16())
+        n += 1
+    }
+    for i in n..cap {
+        poke<u16>(dst + i * 2, 0u16)
+    }
+}
+
+priv fn read_uid(addr: u64) -> Uid needs { std.Unsafe } {
+    Uid { lo: peek<u64>(addr), hi: peek<u64>(addr + 8) }
+}
+
+priv fn ref_up(lock: u64, refs: u64) -> u32 needs { std.Unsafe, Win } {
+    Win.lock(lock)
+    let n = peek<u32>(refs) + 1
+    poke<u32>(refs, n)
+    Win.unlock(lock)
+    n
+}
+
+/// Returns the remaining count; `0` means the caller must free the object.
+priv fn ref_down(lock: u64, refs: u64) -> u32 needs { std.Unsafe, Win } {
+    Win.lock(lock)
+    let old = peek<u32>(refs)
+    let n: u32 = if old > 0 { old - 1 } else { 0 }
+    poke<u32>(refs, n)
+    Win.unlock(lock)
+    n
+}
+
+// ---------------------------------------------------------------------------
+// Instance helpers
+// ---------------------------------------------------------------------------
+
+priv fn desc_of(base: u64) -> PluginDesc needs { std.Unsafe } {
+    peek<PluginDesc>(base + I_DESC)
+}
+
+priv fn param_count(base: u64) -> u64 needs { std.Unsafe } {
+    desc_of(base).param_count.to_u64()
+}
+
+priv fn param_addr(params_at: u64, index: u64) -> u64 {
+    params_at + index * std.mem.size_of<ParamDesc>()
+}
+
+priv fn inst_param(base: u64, id: u32) -> ParamDesc needs { std.Unsafe } {
+    peek<ParamDesc>(param_addr(base + I_DESC + std.mem.size_of<PluginDesc>(), id.to_u64()))
+}
+
+/// Lock-free: one aligned 32-bit store, which x86-64 performs atomically.
+priv fn set_value(base: u64, id: u32, v: f64) needs { std.Unsafe } {
+    poke<f32>(base + I_PARAMS + id.to_u64() * 4, vst3.clamp01(v).to_f32())
+}
+
+priv fn value_of(base: u64, id: u32) -> f64 needs { std.Unsafe } {
+    peek<f32>(base + I_PARAMS + id.to_u64() * 4).to_f64()
+}
+
+priv fn known(base: u64, id: u32) -> bool needs { std.Unsafe } {
+    id.to_u64() < param_count(base)
+}
+
+priv fn drop_handler(base: u64) needs { std.Unsafe, Host } {
+    let handler = peek<u64>(base + I_HANDLER)
+    if handler != 0 {
+        poke<u64>(base + I_HANDLER, 0u64)
+        let _ = Host.ref_op(vfn(handler, 2), handler)
+    }
+}
+
+priv fn inst_query(base: u64, iid: u64, out: u64) -> i32 needs { std.Unsafe, Win } {
+    if iid == 0 || out == 0 { return INVALID_ARGUMENT }
+    let want = read_uid(iid)
+    let off: u64 = if want == iid_funknown() || want == iid_iplugin_base() || want == iid_icomponent() {
+        I_COMP
+    } else if want == iid_iaudio_processor() {
+        I_PROC
+    } else if want == iid_iedit_controller() {
+        I_CTRL
+    } else if want == iid_iprocess_context_requirements() {
+        I_REQ
+    } else {
+        poke<u64>(out, 0u64)
+        return NO_INTERFACE
+    }
+    let _ = ref_up(base + I_LOCK, base + I_REFS)
+    poke<u64>(out, base + off)
+    OK
+}
+
+priv fn inst_release(base: u64) -> u32 needs { std.Unsafe, Win, Crt, Host } {
+    let left = ref_down(base + I_LOCK, base + I_REFS)
+    if left == 0 {
+        drop_handler(base)
+        Crt.free(base)
+    }
+    left
+}
+
+// ---------------------------------------------------------------------------
+// FUnknown, one triple per vtable (each `this` sits at its own offset)
+// ---------------------------------------------------------------------------
+
+@c_fn("bvst_comp_qi")
+pub fn comp_qi(this: u64, iid: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Crt, Win, Host, Slots } { inst_query(this - I_COMP, iid, out) } } }
+@c_fn("bvst_comp_add")
+pub fn comp_add(this: u64) -> u32 { provide { std.Unsafe } { provide { Crt, Win, Host, Slots } { ref_up(this - I_COMP + I_LOCK, this - I_COMP + I_REFS) } } }
+@c_fn("bvst_comp_rel")
+pub fn comp_rel(this: u64) -> u32 { provide { std.Unsafe } { provide { Crt, Win, Host, Slots } { inst_release(this - I_COMP) } } }
+
+@c_fn("bvst_proc_qi")
+pub fn proc_qi(this: u64, iid: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Crt, Win, Host, Slots } { inst_query(this - I_PROC, iid, out) } } }
+@c_fn("bvst_proc_add")
+pub fn proc_add(this: u64) -> u32 { provide { std.Unsafe } { provide { Crt, Win, Host, Slots } { ref_up(this - I_PROC + I_LOCK, this - I_PROC + I_REFS) } } }
+@c_fn("bvst_proc_rel")
+pub fn proc_rel(this: u64) -> u32 { provide { std.Unsafe } { provide { Crt, Win, Host, Slots } { inst_release(this - I_PROC) } } }
+
+@c_fn("bvst_ctrl_qi")
+pub fn ctrl_qi(this: u64, iid: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Crt, Win, Host, Slots } { inst_query(this - I_CTRL, iid, out) } } }
+@c_fn("bvst_ctrl_add")
+pub fn ctrl_add(this: u64) -> u32 { provide { std.Unsafe } { provide { Crt, Win, Host, Slots } { ref_up(this - I_CTRL + I_LOCK, this - I_CTRL + I_REFS) } } }
+@c_fn("bvst_ctrl_rel")
+pub fn ctrl_rel(this: u64) -> u32 { provide { std.Unsafe } { provide { Crt, Win, Host, Slots } { inst_release(this - I_CTRL) } } }
+
+@c_fn("bvst_req_qi")
+pub fn req_qi(this: u64, iid: u64, out: u64) -> i32 { provide { std.Unsafe } { provide { Crt, Win, Host, Slots } { inst_query(this - I_REQ, iid, out) } } }
+@c_fn("bvst_req_add")
+pub fn req_add(this: u64) -> u32 { provide { std.Unsafe } { provide { Crt, Win, Host, Slots } { ref_up(this - I_REQ + I_LOCK, this - I_REQ + I_REFS) } } }
+@c_fn("bvst_req_rel")
+pub fn req_rel(this: u64) -> u32 { provide { std.Unsafe } { provide { Crt, Win, Host, Slots } { inst_release(this - I_REQ) } } }
+
+@c_fn("bvst_req_get")
+pub fn req_get(this: u64) -> u32 { 0u32 }
+
+// ---------------------------------------------------------------------------
+// IPluginBase / IComponent
+// ---------------------------------------------------------------------------
+
+@c_fn("bvst_initialize")
+pub fn initialize(this: u64, context: u64) -> i32 { OK }
+
+@c_fn("bvst_comp_terminate")
+pub fn comp_terminate(this: u64) -> i32 {
+    provide { std.Unsafe } { provide { Crt, Win, Host, Slots } { drop_handler(this - I_COMP) } }
+    OK
+}
+
+/// Single component: there is no separate controller class.
+@c_fn("bvst_controller_cid")
+pub fn controller_cid(this: u64, out: u64) -> i32 { NOT_IMPLEMENTED }
+
+@c_fn("bvst_set_io_mode")
+pub fn set_io_mode(this: u64, mode: i32) -> i32 { NOT_IMPLEMENTED }
+
+@c_fn("bvst_bus_count")
+pub fn bus_count(this: u64, media: i32, dir: i32) -> i32 {
+    if media == vst3_sys.K_MEDIA_AUDIO { 1 } else { 0 }
+}
+
+@c_fn("bvst_bus_info")
+pub fn bus_info(this: u64, media: i32, dir: i32, index: i32, out: u64) -> i32 {
+    if out == 0 || index != 0 || media != vst3_sys.K_MEDIA_AUDIO { return INVALID_ARGUMENT }
+    if dir != vst3_sys.K_BUS_INPUT && dir != vst3_sys.K_BUS_OUTPUT { return INVALID_ARGUMENT }
+    let info = vst3_sys.BusInfo {
+        media_type: media
+        direction: dir
+        channel_count: 2
+        name: [0u16; 128]
+        bus_type: vst3_sys.K_BUS_MAIN
+        flags: vst3_sys.K_BUS_DEFAULT_ACTIVE
+    }
+    vst3_sys.write_utf16_buf(if dir == vst3_sys.K_BUS_INPUT { "Stereo In" } else { "Stereo Out" }, mut info.name)
+    provide { std.Unsafe } { provide { Crt, Win, Host, Slots } { poke<vst3_sys.BusInfo>(out, info) } }
+    OK
+}
+
+@c_fn("bvst_routing_info")
+pub fn routing_info(this: u64, in_info: u64, out_info: u64) -> i32 { NOT_IMPLEMENTED }
+
+@c_fn("bvst_activate_bus")
+pub fn activate_bus(this: u64, media: i32, dir: i32, index: i32, state: u8) -> i32 {
+    if media != vst3_sys.K_MEDIA_AUDIO || index != 0 { return INVALID_ARGUMENT }
+    if dir != vst3_sys.K_BUS_INPUT && dir != vst3_sys.K_BUS_OUTPUT { return INVALID_ARGUMENT }
+    OK
+}
+
+@c_fn("bvst_set_active")
+pub fn set_active(this: u64, state: u8) -> i32 {
+    if state != 0 {
+        provide { std.Unsafe } { provide { Crt, Win, Host, Slots } {
+            for i in 0..DSP_STATE_SLOTS {
+                poke<f32>(this - I_COMP + I_DSP + i * 4, 0.0f32)
+            }
+        } }
+    }
+    OK
+}
+
+// ---------------------------------------------------------------------------
+// State persistence
+// ---------------------------------------------------------------------------
+
+priv fn load_state(base: u64, stream: u64) -> i32 needs { std.Unsafe, Host } {
+    if stream == 0 { return INVALID_ARGUMENT }
+    let total: u64 = 0
+    while total < IO_BUF_LEN {
+        poke<i32>(base + I_IO_COUNT, 0i32)
+        let r = Host.stream_io(vfn(stream, 3), stream, base + I_IO_BUF + total, (IO_BUF_LEN - total).to_i32(), base + I_IO_COUNT)
+        let got = peek<i32>(base + I_IO_COUNT)
+        if r != OK || got <= 0 { break }
+        total += got.to_u64()
+    }
+    if total < 12 || total > IO_BUF_LEN { return FALSE }
+    let bytes: Vec<u8> = Vec.with_capacity(total)
+    for i in 0..total {
+        bytes.push(peek<u8>(base + I_IO_BUF + i))
+    }
+    let saved = try { vst3.decode_state(bytes)? } catch {
+        vst3.StateError.Truncated => return FALSE
+        vst3.StateError.BadMagic => return FALSE
+        vst3.StateError.UnsupportedVersion { .. } => return FALSE
+    }
+    for i in 0..saved.len() {
+        if known(base, saved[i].id) {
+            set_value(base, saved[i].id, saved[i].normalized)
+        }
+    }
+    OK
+}
+
+priv fn save_state(base: u64, stream: u64) -> i32 needs { std.Unsafe, Host } {
+    if stream == 0 { return INVALID_ARGUMENT }
+    let n = param_count(base)
+    let saved: Vec<vst3.SavedParam> = Vec.with_capacity(n)
+    for i in 0..n {
+        saved.push(vst3.SavedParam { id: i.to_u32(), normalized: value_of(base, i.to_u32()) })
+    }
+    let bytes = vst3.encode_state(saved)
+    if bytes.len() > IO_BUF_LEN { return INTERNAL_ERROR }
+    for i in 0..bytes.len() {
+        poke<u8>(base + I_IO_BUF + i, bytes[i])
+    }
+    poke<i32>(base + I_IO_COUNT, 0i32)
+    Host.stream_io(vfn(stream, 4), stream, base + I_IO_BUF, bytes.len().to_i32(), base + I_IO_COUNT)
+}
+
+@c_fn("bvst_comp_set_state")
+pub fn comp_set_state(this: u64, stream: u64) -> i32 { provide { std.Unsafe } { provide { Crt, Win, Host, Slots } { load_state(this - I_COMP, stream) } } }
+@c_fn("bvst_comp_get_state")
+pub fn comp_get_state(this: u64, stream: u64) -> i32 { provide { std.Unsafe } { provide { Crt, Win, Host, Slots } { save_state(this - I_COMP, stream) } } }
+
+// ---------------------------------------------------------------------------
+// IAudioProcessor
+// ---------------------------------------------------------------------------
+
+@c_fn("bvst_set_bus_arrangements")
+pub fn set_bus_arrangements(this: u64, ins: u64, num_ins: i32, outs: u64, num_outs: i32) -> i32 {
+    if num_ins != 1 || num_outs != 1 || ins == 0 || outs == 0 { return FALSE }
+    provide { std.Unsafe } { provide { Crt, Win, Host, Slots } {
+        if peek<u64>(ins) == vst3_sys.K_ARR_STEREO && peek<u64>(outs) == vst3_sys.K_ARR_STEREO { OK } else { FALSE }
+    } }
+}
+
+@c_fn("bvst_get_bus_arrangement")
+pub fn get_bus_arrangement(this: u64, dir: i32, index: i32, out: u64) -> i32 {
+    if out == 0 || index != 0 { return INVALID_ARGUMENT }
+    if dir != vst3_sys.K_BUS_INPUT && dir != vst3_sys.K_BUS_OUTPUT { return INVALID_ARGUMENT }
+    provide { std.Unsafe } { provide { Crt, Win, Host, Slots } { poke<u64>(out, vst3_sys.K_ARR_STEREO) } }
+    OK
+}
+
+@c_fn("bvst_can_process_sample_size")
+pub fn can_process_sample_size(this: u64, size: i32) -> i32 {
+    if size == vst3_sys.K_SAMPLE_32 { OK } else { FALSE }
+}
+
+@c_fn("bvst_latency")
+pub fn latency(this: u64) -> u32 { 0u32 }
+
+@c_fn("bvst_setup_processing")
+pub fn setup_processing(this: u64, setup: u64) -> i32 {
+    if setup == 0 { return INVALID_ARGUMENT }
+    provide { std.Unsafe } { provide { Crt, Win, Host, Slots } {
+        let s = peek<vst3_sys.ProcessSetup>(setup)
+        if s.symbolic_sample_size == vst3_sys.K_SAMPLE_32 { OK } else { FALSE }
+    } }
+}
+
+@c_fn("bvst_set_processing")
+pub fn set_processing(this: u64, state: u8) -> i32 { OK }
+
+/// Applies the last automation point of each queue to the parameter values.
+@budget(max_heap_allocs: 0)
+priv fn drain_changes(base: u64, changes: u64) needs { std.Unsafe, Host } {
+    if changes == 0 { return }
+    let queues = Host.i32_0(vfn(changes, 3), changes)
+    let i: i32 = 0
+    while i < queues {
+        let q = Host.ptr_i32(vfn(changes, 4), changes, i)
+        i += 1
+        if q == 0 { continue }
+        let id = Host.ref_op(vfn(q, 3), q)
+        let points = Host.i32_0(vfn(q, 4), q)
+        if points <= 0 || !known(base, id) { continue }
+        let r = Host.get_point(vfn(q, 5), q, points - 1, base + I_PT_OFFSET, base + I_PT_VALUE)
+        if r == OK {
+            set_value(base, id, peek<f64>(base + I_PT_VALUE))
+        }
+    }
+}
+
+/// Runs the plugin DSP over the host's buffers. Flush-only and buffer-less blocks are accepted.
+@budget(max_heap_allocs: 0)
+priv fn render(base: u64, data_at: u64) needs { std.Unsafe, Host } {
+    let data = peek<vst3_sys.ProcessData>(data_at)
+    drain_changes(base, data.input_param_changes.raw())
+
+    if data.num_samples <= 0 || data.num_outputs <= 0 || data.outputs.is_null() { return }
+    if data.symbolic_sample_size != vst3_sys.K_SAMPLE_32 { return }
+
+    let out_bus = data.outputs.read()
+    if out_bus.num_channels <= 0 || out_bus.channel_buffers.is_null() { return }
+    let stereo_out = out_bus.num_channels >= 2
+    let out_l = out_bus.channel_buffers.read().raw()
+    let out_r = if stereo_out { out_bus.channel_buffers.read_at(1).raw() } else { 0u64 }
+
+    let in_l: u64 = 0
+    let in_r: u64 = 0
+    if data.num_inputs > 0 && !data.inputs.is_null() {
+        let in_bus = data.inputs.read()
+        if in_bus.num_channels >= 1 && !in_bus.channel_buffers.is_null() {
+            // A channel flagged silent may hold stale samples, so treat it as absent.
+            if (in_bus.silence_flags & 1) == 0 {
+                in_l = in_bus.channel_buffers.read().raw()
+            }
+            if in_bus.num_channels >= 2 && (in_bus.silence_flags & 2) == 0 {
+                in_r = in_bus.channel_buffers.read_at(1).raw()
+            }
+        }
+    }
+
+    let silent: u64 = (if in_l == 0 { 1u64 } else { 0u64 }) | (if in_r == 0 && stereo_out { 2u64 } else { 0u64 })
+    Host.dsp(desc_of(base).process_fp, in_l, in_r, out_l, out_r, data.num_samples.to_u32(), base + I_PARAMS, base + I_DSP)
+    poke<u64>(data.outputs.raw() + 8, silent)
+}
+
+@c_fn("bvst_process")
+pub fn process(this: u64, data: u64) -> i32 {
+    if data == 0 { return INVALID_ARGUMENT }
+    provide { std.Unsafe } { provide { Crt, Win, Host, Slots } { render(this - I_PROC, data) } }
+    OK
+}
+
+@c_fn("bvst_tail")
+pub fn tail(this: u64) -> u32 { vst3_sys.K_NO_TAIL }
+
+// ---------------------------------------------------------------------------
+// IEditController
+// ---------------------------------------------------------------------------
+
+@c_fn("bvst_ctrl_terminate")
+pub fn ctrl_terminate(this: u64) -> i32 {
+    provide { std.Unsafe } { provide { Crt, Win, Host, Slots } { drop_handler(this - I_CTRL) } }
+    OK
+}
+
+@c_fn("bvst_set_component_state")
+pub fn set_component_state(this: u64, stream: u64) -> i32 { provide { std.Unsafe } { provide { Crt, Win, Host, Slots } { load_state(this - I_CTRL, stream) } } }
+
+/// The controller keeps no state of its own beyond the component's.
+@c_fn("bvst_ctrl_state")
+pub fn ctrl_state(this: u64, stream: u64) -> i32 { OK }
+
+@c_fn("bvst_param_count")
+pub fn get_parameter_count(this: u64) -> i32 {
+    provide { std.Unsafe } { provide { Crt, Win, Host, Slots } { param_count(this - I_CTRL).to_i32() } }
+}
+
+@c_fn("bvst_param_info")
+pub fn get_parameter_info(this: u64, index: i32, out: u64) -> i32 {
+    if out == 0 || index < 0 { return INVALID_ARGUMENT }
+    provide { std.Unsafe } { provide { Crt, Win, Host, Slots } {
+        let base = this - I_CTRL
+        if !known(base, index.to_u32()) { return INVALID_ARGUMENT }
+        poke<vst3_sys.ParameterInfo>(out, inst_param(base, index.to_u32()).info)
+    } }
+    OK
+}
+
+@c_fn("bvst_param_string")
+pub fn get_param_string(this: u64, id: u32, normalized: f64, out: u64) -> i32 {
+    if out == 0 { return INVALID_ARGUMENT }
+    provide { std.Unsafe } { provide { Crt, Win, Host, Slots } {
+        let base = this - I_CTRL
+        if !known(base, id) { return INVALID_ARGUMENT }
+        let p = inst_param(base, id)
+        let plain = p.min + vst3.clamp01(normalized) * (p.max - p.min)
+        vst3_sys.write_utf16_ptr(vst3.format_fixed(plain, p.decimals), std.ffi.MutPtr.from_raw<u16>(out), 128)
+    } }
+    OK
+}
+
+@c_fn("bvst_param_value")
+pub fn get_param_value_by_string(this: u64, id: u32, text: u64, out: u64) -> i32 {
+    if text == 0 || out == 0 { return INVALID_ARGUMENT }
+    provide { std.Unsafe } { provide { Crt, Win, Host, Slots } {
+        let base = this - I_CTRL
+        if !known(base, id) { return INVALID_ARGUMENT }
+        let p = inst_param(base, id)
+        let s = vst3_sys.read_utf16_ptr(std.ffi.Ptr.from_raw<u16>(text), 128)
+        let parts = s.trim().split(" ")
+        if parts.len() == 0 || p.max <= p.min { return FALSE }
+        let plain: Option<f64> = try { Option.Some(std.num.parse_f64(parts[0])?) } catch { std.Malformed { .. } => Option.None }
+        if plain is .Some(v) {
+            poke<f64>(out, vst3.clamp01((v - p.min) / (p.max - p.min)))
+            OK
+        } else {
+            FALSE
+        }
+    } }
+}
+
+@c_fn("bvst_norm_to_plain")
+pub fn norm_to_plain(this: u64, id: u32, normalized: f64) -> f64 {
+    provide { std.Unsafe } { provide { Crt, Win, Host, Slots } {
+        let base = this - I_CTRL
+        if !known(base, id) { return normalized }
+        let p = inst_param(base, id)
+        p.min + vst3.clamp01(normalized) * (p.max - p.min)
+    } }
+}
+
+@c_fn("bvst_plain_to_norm")
+pub fn plain_to_norm(this: u64, id: u32, plain: f64) -> f64 {
+    provide { std.Unsafe } { provide { Crt, Win, Host, Slots } {
+        let base = this - I_CTRL
+        if !known(base, id) { return plain }
+        let p = inst_param(base, id)
+        if p.max <= p.min { 0.0 } else { vst3.clamp01((plain - p.min) / (p.max - p.min)) }
+    } }
+}
+
+@c_fn("bvst_get_normalized")
+pub fn get_param_normalized(this: u64, id: u32) -> f64 {
+    provide { std.Unsafe } { provide { Crt, Win, Host, Slots } {
+        let base = this - I_CTRL
+        if !known(base, id) { return 0.0 }
+        value_of(base, id)
+    } }
+}
+
+@c_fn("bvst_set_normalized")
+pub fn set_param_normalized(this: u64, id: u32, normalized: f64) -> i32 {
+    provide { std.Unsafe } { provide { Crt, Win, Host, Slots } {
+        let base = this - I_CTRL
+        if !known(base, id) { return INVALID_ARGUMENT }
+        set_value(base, id, normalized)
+    } }
+    OK
+}
+
+@c_fn("bvst_set_component_handler")
+pub fn set_component_handler(this: u64, handler: u64) -> i32 {
+    provide { std.Unsafe } { provide { Crt, Win, Host, Slots } {
+        let base = this - I_CTRL
+        if peek<u64>(base + I_HANDLER) == handler { return OK }
+        drop_handler(base)
+        if handler != 0 {
+            let _ = Host.ref_op(vfn(handler, 1), handler)
+            poke<u64>(base + I_HANDLER, handler)
+        }
+    } }
+    OK
+}
+
+/// Opens the slider editor (see view.blood) for the host's "editor" view.
+@c_fn("bvst_create_view")
+pub fn create_view(this: u64, name: u64) -> u64 {
+    if name == 0 { return 0 }
+    provide { std.Unsafe } {
+        provide { Crt, Win, ViewSlots } {
+            if peek<u8>(name) != 101 { return 0 } // 'e'ditor
+            make_view(this - I_CTRL)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Vtable construction
+// ---------------------------------------------------------------------------
+
+extern service Slots {
+    @c_symbol("bvst_factory_qi") fn factory_qi() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    @c_symbol("bvst_factory_add") fn factory_add() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("bvst_factory_rel") fn factory_rel() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("bvst_factory_info") fn factory_info() -> std.ffi.CFn<fn(u64, u64) -> i32>
+    @c_symbol("bvst_count_classes") fn count_classes() -> std.ffi.CFn<fn(u64) -> i32>
+    @c_symbol("bvst_class_info") fn class_info() -> std.ffi.CFn<fn(u64, i32, u64) -> i32>
+    @c_symbol("bvst_create_instance") fn create_instance() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>
+    @c_symbol("bvst_class_info2") fn class_info2() -> std.ffi.CFn<fn(u64, i32, u64) -> i32>
+    @c_symbol("bvst_class_info_w") fn class_info_w() -> std.ffi.CFn<fn(u64, i32, u64) -> i32>
+    @c_symbol("bvst_set_host_context") fn set_host_context() -> std.ffi.CFn<fn(u64, u64) -> i32>
+
+    @c_symbol("bvst_comp_qi") fn comp_qi() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    @c_symbol("bvst_comp_add") fn comp_add() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("bvst_comp_rel") fn comp_rel() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("bvst_initialize") fn initialize() -> std.ffi.CFn<fn(u64, u64) -> i32>
+    @c_symbol("bvst_comp_terminate") fn comp_terminate() -> std.ffi.CFn<fn(u64) -> i32>
+    @c_symbol("bvst_controller_cid") fn controller_cid() -> std.ffi.CFn<fn(u64, u64) -> i32>
+    @c_symbol("bvst_set_io_mode") fn set_io_mode() -> std.ffi.CFn<fn(u64, i32) -> i32>
+    @c_symbol("bvst_bus_count") fn bus_count() -> std.ffi.CFn<fn(u64, i32, i32) -> i32>
+    @c_symbol("bvst_bus_info") fn bus_info() -> std.ffi.CFn<fn(u64, i32, i32, i32, u64) -> i32>
+    @c_symbol("bvst_routing_info") fn routing_info() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    @c_symbol("bvst_activate_bus") fn activate_bus() -> std.ffi.CFn<fn(u64, i32, i32, i32, u8) -> i32>
+    @c_symbol("bvst_set_active") fn set_active() -> std.ffi.CFn<fn(u64, u8) -> i32>
+    @c_symbol("bvst_comp_set_state") fn comp_set_state() -> std.ffi.CFn<fn(u64, u64) -> i32>
+    @c_symbol("bvst_comp_get_state") fn comp_get_state() -> std.ffi.CFn<fn(u64, u64) -> i32>
+
+    @c_symbol("bvst_proc_qi") fn proc_qi() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    @c_symbol("bvst_proc_add") fn proc_add() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("bvst_proc_rel") fn proc_rel() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("bvst_set_bus_arrangements") fn set_bus_arrangements() -> std.ffi.CFn<fn(u64, u64, i32, u64, i32) -> i32>
+    @c_symbol("bvst_get_bus_arrangement") fn get_bus_arrangement() -> std.ffi.CFn<fn(u64, i32, i32, u64) -> i32>
+    @c_symbol("bvst_can_process_sample_size") fn can_process_sample_size() -> std.ffi.CFn<fn(u64, i32) -> i32>
+    @c_symbol("bvst_latency") fn latency() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("bvst_setup_processing") fn setup_processing() -> std.ffi.CFn<fn(u64, u64) -> i32>
+    @c_symbol("bvst_set_processing") fn set_processing() -> std.ffi.CFn<fn(u64, u8) -> i32>
+    @c_symbol("bvst_process") fn process() -> std.ffi.CFn<fn(u64, u64) -> i32>
+    @c_symbol("bvst_tail") fn tail() -> std.ffi.CFn<fn(u64) -> u32>
+
+    @c_symbol("bvst_ctrl_qi") fn ctrl_qi() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    @c_symbol("bvst_ctrl_add") fn ctrl_add() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("bvst_ctrl_rel") fn ctrl_rel() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("bvst_ctrl_terminate") fn ctrl_terminate() -> std.ffi.CFn<fn(u64) -> i32>
+    @c_symbol("bvst_set_component_state") fn set_component_state() -> std.ffi.CFn<fn(u64, u64) -> i32>
+    @c_symbol("bvst_ctrl_state") fn ctrl_state() -> std.ffi.CFn<fn(u64, u64) -> i32>
+    @c_symbol("bvst_param_count") fn get_parameter_count() -> std.ffi.CFn<fn(u64) -> i32>
+    @c_symbol("bvst_param_info") fn get_parameter_info() -> std.ffi.CFn<fn(u64, i32, u64) -> i32>
+    @c_symbol("bvst_param_string") fn get_param_string() -> std.ffi.CFn<fn(u64, u32, f64, u64) -> i32>
+    @c_symbol("bvst_param_value") fn get_param_value() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> i32>
+    @c_symbol("bvst_norm_to_plain") fn norm_to_plain() -> std.ffi.CFn<fn(u64, u32, f64) -> f64>
+    @c_symbol("bvst_plain_to_norm") fn plain_to_norm() -> std.ffi.CFn<fn(u64, u32, f64) -> f64>
+    @c_symbol("bvst_get_normalized") fn get_normalized() -> std.ffi.CFn<fn(u64, u32) -> f64>
+    @c_symbol("bvst_set_normalized") fn set_normalized() -> std.ffi.CFn<fn(u64, u32, f64) -> i32>
+    @c_symbol("bvst_set_component_handler") fn set_component_handler() -> std.ffi.CFn<fn(u64, u64) -> i32>
+    @c_symbol("bvst_create_view") fn create_view() -> std.ffi.CFn<fn(u64, u64) -> u64>
+
+    @c_symbol("bvst_req_qi") fn req_qi() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    @c_symbol("bvst_req_add") fn req_add() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("bvst_req_rel") fn req_rel() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("bvst_req_get") fn req_get() -> std.ffi.CFn<fn(u64) -> u32>
+}
+
+/// Writes `slots` at `at`, points the object slot at `object_at` to it, returns the next free byte.
+priv fn put_vtable(object_at: u64, at: u64, slots: [u64]) -> u64 needs { std.Unsafe } {
+    for i in 0..slots.len() {
+        poke<u64>(at + i * 8, slots[i])
+    }
+    poke<u64>(object_at, at)
+    at + slots.len() * 8
+}
+
+priv fn install_instance_vtables(base: u64, at: u64) needs { std.Unsafe, Slots } {
+    let comp: [u64; 14] = [
+        Slots.comp_qi().raw(), Slots.comp_add().raw(), Slots.comp_rel().raw(),
+        Slots.initialize().raw(), Slots.comp_terminate().raw(), Slots.controller_cid().raw(),
+        Slots.set_io_mode().raw(), Slots.bus_count().raw(), Slots.bus_info().raw(),
+        Slots.routing_info().raw(), Slots.activate_bus().raw(), Slots.set_active().raw(),
+        Slots.comp_set_state().raw(), Slots.comp_get_state().raw(),
+    ]
+    let proc: [u64; 11] = [
+        Slots.proc_qi().raw(), Slots.proc_add().raw(), Slots.proc_rel().raw(),
+        Slots.set_bus_arrangements().raw(), Slots.get_bus_arrangement().raw(),
+        Slots.can_process_sample_size().raw(), Slots.latency().raw(), Slots.setup_processing().raw(),
+        Slots.set_processing().raw(), Slots.process().raw(), Slots.tail().raw(),
+    ]
+    let ctrl: [u64; 18] = [
+        Slots.ctrl_qi().raw(), Slots.ctrl_add().raw(), Slots.ctrl_rel().raw(),
+        Slots.initialize().raw(), Slots.ctrl_terminate().raw(), Slots.set_component_state().raw(),
+        Slots.ctrl_state().raw(), Slots.ctrl_state().raw(), Slots.get_parameter_count().raw(),
+        Slots.get_parameter_info().raw(), Slots.get_param_string().raw(), Slots.get_param_value().raw(),
+        Slots.norm_to_plain().raw(), Slots.plain_to_norm().raw(), Slots.get_normalized().raw(),
+        Slots.set_normalized().raw(), Slots.set_component_handler().raw(), Slots.create_view().raw(),
+    ]
+    let req: [u64; 4] = [
+        Slots.req_qi().raw(), Slots.req_add().raw(), Slots.req_rel().raw(), Slots.req_get().raw(),
+    ]
+    let next = put_vtable(base + I_COMP, at, comp)
+    let next2 = put_vtable(base + I_PROC, next, proc)
+    let next3 = put_vtable(base + I_CTRL, next2, ctrl)
+    let _ = put_vtable(base + I_REQ, next3, req)
+}
+
+// ---------------------------------------------------------------------------
+// IPluginFactory3
+// ---------------------------------------------------------------------------
+
+/// Allocates a factory holding one plugin class; returns `0` if allocation fails or `params`
+/// exceeds [[MAX_PARAMS]]. The caller owns one reference.
+pub fn make_factory(desc: PluginDesc, params: [ParamDesc]) -> u64 needs { std.Unsafe, Crt, Slots } {
+    if params.len() > MAX_PARAMS || params.len() != desc.param_count.to_u64() { return 0 }
+    let params_at = F_DESC + std.mem.size_of<PluginDesc>()
+    let vt_at = params_at + MAX_PARAMS * std.mem.size_of<ParamDesc>()
+    let base = Crt.calloc(1, vt_at + VT_FACTORY * 8)
+    if base == 0 { return 0 }
+    poke<PluginDesc>(base + F_DESC, desc)
+    for i in 0..params.len() {
+        poke<ParamDesc>(param_addr(base + params_at, i), params[i])
+    }
+    let vt: [u64; 10] = [
+        Slots.factory_qi().raw(), Slots.factory_add().raw(), Slots.factory_rel().raw(),
+        Slots.factory_info().raw(), Slots.count_classes().raw(), Slots.class_info().raw(),
+        Slots.create_instance().raw(), Slots.class_info2().raw(), Slots.class_info_w().raw(),
+        Slots.set_host_context().raw(),
+    ]
+    let _ = put_vtable(base, base + vt_at, vt)
+    poke<u32>(base + F_REFS, 1u32)
+    base
+}
+
+@c_fn("bvst_factory_qi")
+pub fn factory_qi(this: u64, iid: u64, out: u64) -> i32 {
+    if iid == 0 || out == 0 { return INVALID_ARGUMENT }
+    provide { std.Unsafe } { provide { Crt, Win, Host, Slots } {
+        let want = read_uid(iid)
+        if want == iid_funknown() || want == iid_iplugin_factory() || want == iid_iplugin_factory2() || want == iid_iplugin_factory3() {
+            let _ = ref_up(this + F_LOCK, this + F_REFS)
+            poke<u64>(out, this)
+            OK
+        } else {
+            poke<u64>(out, 0u64)
+            NO_INTERFACE
+        }
+    } }
+}
+
+@c_fn("bvst_factory_add")
+pub fn factory_add(this: u64) -> u32 { provide { std.Unsafe } { provide { Crt, Win, Host, Slots } { ref_up(this + F_LOCK, this + F_REFS) } } }
+
+@c_fn("bvst_factory_rel")
+pub fn factory_rel(this: u64) -> u32 {
+    provide { std.Unsafe } { provide { Crt, Win, Host, Slots } {
+        let left = ref_down(this + F_LOCK, this + F_REFS)
+        if left == 0 {
+            Crt.free(this)
+        }
+        left
+    } }
+}
+
+@c_fn("bvst_factory_info")
+pub fn factory_info(this: u64, out: u64) -> i32 {
+    if out == 0 { return INVALID_ARGUMENT }
+    provide { std.Unsafe } { provide { Crt, Win, Host, Slots } {
+        let d = peek<PluginDesc>(this + F_DESC)
+        poke<vst3_sys.PFactoryInfo>(out, vst3_sys.PFactoryInfo {
+            vendor: d.vendor
+            url: d.url
+            email: d.email
+            flags: vst3_sys.K_UNICODE
+        })
+    } }
+    OK
+}
+
+@c_fn("bvst_count_classes")
+pub fn count_classes(this: u64) -> i32 { 1 }
+
+@c_fn("bvst_class_info")
+pub fn class_info(this: u64, index: i32, out: u64) -> i32 {
+    if index != 0 || out == 0 { return INVALID_ARGUMENT }
+    provide { std.Unsafe } { provide { Crt, Win, Host, Slots } {
+        let d = peek<PluginDesc>(this + F_DESC)
+        let info = vst3_sys.PClassInfo {
+            cid: [0u8; 16]
+            cardinality: vst3_sys.K_MANY_INSTANCES
+            category: [0u8; 32]
+            name: d.name
+        }
+        vst3_sys.write_ascii_buf("Audio Module Class", mut info.category)
+        poke<vst3_sys.PClassInfo>(out, info)
+        poke<u64>(out, d.cid_lo)
+        poke<u64>(out + 8, d.cid_hi)
+    } }
+    OK
+}
+
+@c_fn("bvst_class_info2")
+pub fn class_info2(this: u64, index: i32, out: u64) -> i32 {
+    if index != 0 || out == 0 { return INVALID_ARGUMENT }
+    provide { std.Unsafe } { provide { Crt, Win, Host, Slots } {
+        let d = peek<PluginDesc>(this + F_DESC)
+        let info = vst3_sys.PClassInfo2 {
+            cid: [0u8; 16]
+            cardinality: vst3_sys.K_MANY_INSTANCES
+            category: [0u8; 32]
+            name: d.name
+            class_flags: 0u32
+            sub_categories: d.sub_categories
+            vendor: d.vendor
+            version: d.version
+            sdk_version: [0u8; 64]
+        }
+        vst3_sys.write_ascii_buf("Audio Module Class", mut info.category)
+        vst3_sys.write_ascii_buf("VST 3.7.11", mut info.sdk_version)
+        poke<vst3_sys.PClassInfo2>(out, info)
+        poke<u64>(out, d.cid_lo)
+        poke<u64>(out + 8, d.cid_hi)
+    } }
+    OK
+}
+
+@c_fn("bvst_class_info_w")
+pub fn class_info_w(this: u64, index: i32, out: u64) -> i32 {
+    if index != 0 || out == 0 { return INVALID_ARGUMENT }
+    provide { std.Unsafe } { provide { Crt, Win, Host, Slots } {
+        let d = peek<PluginDesc>(this + F_DESC)
+        let info = vst3_sys.PClassInfoW {
+            cid: [0u8; 16]
+            cardinality: vst3_sys.K_MANY_INSTANCES
+            category: [0u8; 32]
+            name: [0u16; 64]
+            class_flags: 0u32
+            sub_categories: d.sub_categories
+            vendor: [0u16; 64]
+            version: [0u16; 64]
+            sdk_version: [0u16; 64]
+        }
+        vst3_sys.write_ascii_buf("Audio Module Class", mut info.category)
+        for i in 0..63u64 {
+            info.name[i] = d.name[i].to_u16()
+            info.vendor[i] = d.vendor[i].to_u16()
+            info.version[i] = d.version[i].to_u16()
+        }
+        vst3_sys.write_utf16_buf("VST 3.7.11", mut info.sdk_version)
+        poke<vst3_sys.PClassInfoW>(out, info)
+        poke<u64>(out, d.cid_lo)
+        poke<u64>(out + 8, d.cid_hi)
+    } }
+    OK
+}
+
+@c_fn("bvst_set_host_context")
+pub fn set_host_context(this: u64, context: u64) -> i32 { OK }
+
+@c_fn("bvst_create_instance")
+pub fn create_instance(this: u64, cid: u64, iid: u64, out: u64) -> i32 {
+    if cid == 0 || iid == 0 || out == 0 { return INVALID_ARGUMENT }
+    provide { std.Unsafe } { provide { Crt, Win, Host, Slots } {
+        poke<u64>(out, 0u64)
+        let d = peek<PluginDesc>(this + F_DESC)
+        if peek<u64>(cid) != d.cid_lo || peek<u64>(cid + 8) != d.cid_hi { return NO_INTERFACE }
+
+        let count = d.param_count.to_u64()
+        let params_at = I_DESC + std.mem.size_of<PluginDesc>()
+        let vt_at = params_at + MAX_PARAMS * std.mem.size_of<ParamDesc>()
+        let base = {
+        Crt.calloc(1, vt_at + (VT_COMP + VT_PROC + VT_CTRL + VT_REQ) * 8)
+}
+        if base == 0 { return OUT_OF_MEMORY }
+
+        poke<PluginDesc>(base + I_DESC, d)
+        for i in 0..count {
+            let p = peek<ParamDesc>(param_addr(this + F_DESC + std.mem.size_of<PluginDesc>(), i))
+            poke<ParamDesc>(param_addr(base + params_at, i), p)
+            set_value(base, i.to_u32(), p.info.default_normalized_value)
+        }
+        install_instance_vtables(base, base + vt_at)
+        poke<u32>(base + I_REFS, 1u32)
+
+        let result = inst_query(base, iid, out)
+        let _ = inst_release(base) // the caller keeps only the queried reference
+        result
+    } }
+}

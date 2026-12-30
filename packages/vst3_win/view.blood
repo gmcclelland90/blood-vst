@@ -1,0 +1,424 @@
+/// The plugin editor: an `IPlugView` hosting one child window that draws a slider per parameter.
+/// Plain Win32/GDI through `extern service`; drag to set, double-click to restore the default.
+namespace vst3_win
+
+// View block offsets (bytes). Slot 0 holds the vtable pointer.
+priv const V_LOCK: u64 = 8
+priv const V_REFS: u64 = 16
+priv const V_BASE: u64 = 24
+priv const V_HWND: u64 = 32
+priv const V_DRAG: u64 = 40       // int32: dragged parameter index + 1, 0 when idle
+priv const V_FONT: u64 = 48
+priv const V_SHOWN: u64 = 56      // 16 * f32: values last painted
+priv const V_PAINT: u64 = 120     // PAINTSTRUCT (72 bytes)
+priv const V_RECT: u64 = 192      // scratch RECT (16 bytes)
+priv const V_TEXT: u64 = 208      // scratch UTF-16, 64 units
+priv const V_CLASS: u64 = 336     // UTF-16 class name, 16 units
+priv const V_WNDCLASS: u64 = 368  // WNDCLASSEXW (80 bytes)
+priv const V_OUT: u64 = 448       // HMODULE out parameter
+priv const V_VTABLE: u64 = 456
+priv const VT_VIEW: u64 = 15
+priv const V_SIZE: u64 = 576
+
+// Logical (96 DPI) layout.
+priv const UI_WIDTH: i32 = 360
+priv const UI_ROW: i32 = 56
+priv const UI_PAD: i32 = 16
+
+// COLORREF is 0x00BBGGRR.
+priv const COLOR_BACK: u32 = 0x00262220
+priv const COLOR_TRACK: u32 = 0x00453E3A
+priv const COLOR_FILL: u32 = 0x003B3BD6
+priv const COLOR_KNOB: u32 = 0x00F0F0F0
+priv const COLOR_TEXT: u32 = 0x00E0DCD8
+
+priv const WM_PAINT: u32 = 0x000F
+priv const WM_ERASEBKGND: u32 = 0x0014
+priv const WM_TIMER: u32 = 0x0113
+priv const WM_MOUSEMOVE: u32 = 0x0200
+priv const WM_LBUTTONDOWN: u32 = 0x0201
+priv const WM_LBUTTONUP: u32 = 0x0202
+priv const WM_LBUTTONDBLCLK: u32 = 0x0203
+priv const WM_CAPTURECHANGED: u32 = 0x0215
+priv const GWLP_USERDATA: i32 = -21
+priv const TIMER_ID: u64 = 1
+
+extern service Gui {
+    fn module_handle(flags: u32, address: u64, out: u64) -> i32 = "GetModuleHandleExW"
+    fn register_class(wndclass: u64) -> u16 = "RegisterClassExW"
+    fn create_window(ex_style: u32, class_name: u64, title: u64, style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, instance: u64, param: u64) -> u64 = "CreateWindowExW"
+    fn destroy_window(hwnd: u64) -> i32 = "DestroyWindow"
+    fn def_window_proc(hwnd: u64, msg: u32, wparam: u64, lparam: u64) -> u64 = "DefWindowProcW"
+    fn set_user_data(hwnd: u64, index: i32, value: u64) -> u64 = "SetWindowLongPtrW"
+    fn user_data(hwnd: u64, index: i32) -> u64 = "GetWindowLongPtrW"
+    fn set_timer(hwnd: u64, id: u64, millis: u32, callback: u64) -> u64 = "SetTimer"
+    fn kill_timer(hwnd: u64, id: u64) -> i32 = "KillTimer"
+    fn set_capture(hwnd: u64) -> u64 = "SetCapture"
+    fn release_capture() -> i32 = "ReleaseCapture"
+    fn invalidate(hwnd: u64, rect: u64, erase: i32) -> i32 = "InvalidateRect"
+    fn begin_paint(hwnd: u64, paint: u64) -> u64 = "BeginPaint"
+    fn end_paint(hwnd: u64, paint: u64) -> i32 = "EndPaint"
+    fn fill_rect(dc: u64, rect: u64, brush: u64) -> i32 = "FillRect"
+    fn draw_text(dc: u64, text: u64, count: i32, rect: u64, format: u32) -> i32 = "DrawTextW"
+    fn load_cursor(instance: u64, name: u64) -> u64 = "LoadCursorW"
+    fn system_dpi() -> u32 = "GetDpiForSystem"
+
+    fn solid_brush(color: u32) -> u64 = "CreateSolidBrush"
+    fn delete_object(object: u64) -> i32 = "DeleteObject"
+    fn select_object(dc: u64, object: u64) -> u64 = "SelectObject"
+    fn set_bk_mode(dc: u64, mode: i32) -> i32 = "SetBkMode"
+    fn set_text_color(dc: u64, color: u32) -> u32 = "SetTextColor"
+    fn create_font(height: i32, width: i32, escapement: i32, orientation: i32, weight: i32, italic: u32, underline: u32, strike: u32, charset: u32, out_precision: u32, clip_precision: u32, quality: u32, pitch: u32, face: u64) -> u64 = "CreateFontW"
+    fn memory_dc(dc: u64) -> u64 = "CreateCompatibleDC"
+    fn memory_bitmap(dc: u64, w: i32, h: i32) -> u64 = "CreateCompatibleBitmap"
+    fn delete_dc(dc: u64) -> i32 = "DeleteDC"
+    fn blit(dest: u64, x: i32, y: i32, w: i32, h: i32, source: u64, sx: i32, sy: i32, rop: u32) -> i32 = "BitBlt"
+}
+
+extern service ViewSlots {
+    @c_symbol("bvst_view_qi") fn view_qi() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    @c_symbol("bvst_view_add") fn view_add() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("bvst_view_rel") fn view_rel() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("bvst_view_platform") fn view_platform() -> std.ffi.CFn<fn(u64, u64) -> i32>
+    @c_symbol("bvst_view_attached") fn view_attached() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    @c_symbol("bvst_view_removed") fn view_removed() -> std.ffi.CFn<fn(u64) -> i32>
+    @c_symbol("bvst_view_wheel") fn view_wheel() -> std.ffi.CFn<fn(u64, f32) -> i32>
+    @c_symbol("bvst_view_key") fn view_key() -> std.ffi.CFn<fn(u64, u16, i16, i16) -> i32>
+    @c_symbol("bvst_view_get_size") fn view_get_size() -> std.ffi.CFn<fn(u64, u64) -> i32>
+    @c_symbol("bvst_view_on_size") fn view_on_size() -> std.ffi.CFn<fn(u64, u64) -> i32>
+    @c_symbol("bvst_view_focus") fn view_focus() -> std.ffi.CFn<fn(u64, u8) -> i32>
+    @c_symbol("bvst_view_set_frame") fn view_set_frame() -> std.ffi.CFn<fn(u64, u64) -> i32>
+    @c_symbol("bvst_view_can_resize") fn view_can_resize() -> std.ffi.CFn<fn(u64) -> i32>
+    @c_symbol("bvst_view_constraint") fn view_constraint() -> std.ffi.CFn<fn(u64, u64) -> i32>
+    @c_symbol("bvst_wndproc") fn wndproc() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>
+}
+
+pub fn iid_iplug_view() -> Uid { inline_uid(0x5BC32507, 0xD06049EA, 0xA6151B52, 0x2B755B29) }
+
+/// Writes `text` as NUL-terminated UTF-16 (BMP only) into a buffer of `cap` units.
+priv fn put_wide(text: str, at: u64, cap: u64) needs { std.Unsafe } {
+    vst3_sys.write_utf16_ptr(text, std.ffi.MutPtr.from_raw<u16>(at), cap)
+}
+
+priv fn scaled(logical: i32) -> i32 needs { Gui } {
+    let dpi = Gui.system_dpi().to_i32()
+    logical * (if dpi > 0 { dpi } else { 96 }) / 96
+}
+
+priv fn ui_height(base: u64) -> i32 needs { std.Unsafe } {
+    param_count(base).to_i32() * UI_ROW + UI_PAD
+}
+
+priv fn set_rect(at: u64, left: i32, top: i32, right: i32, bottom: i32) needs { std.Unsafe } {
+    poke<vst3_sys.ViewRect>(at, vst3_sys.ViewRect { left, top, right, bottom })
+}
+
+/// Allocates a view holding one reference on the instance; `0` if allocation fails.
+priv fn make_view(base: u64) -> u64 needs { std.Unsafe, Win, Crt, ViewSlots } {
+    let view = Crt.calloc(1, V_SIZE)
+    if view == 0 { return 0 }
+    let table: [u64; 15] = [
+        ViewSlots.view_qi().raw(), ViewSlots.view_add().raw(), ViewSlots.view_rel().raw(),
+        ViewSlots.view_platform().raw(), ViewSlots.view_attached().raw(), ViewSlots.view_removed().raw(),
+        ViewSlots.view_wheel().raw(), ViewSlots.view_key().raw(), ViewSlots.view_key().raw(),
+        ViewSlots.view_get_size().raw(), ViewSlots.view_on_size().raw(), ViewSlots.view_focus().raw(),
+        ViewSlots.view_set_frame().raw(), ViewSlots.view_can_resize().raw(), ViewSlots.view_constraint().raw(),
+    ]
+    let _ = put_vtable(view, view + V_VTABLE, table)
+    poke<u64>(view + V_BASE, base)
+    poke<u32>(view + V_REFS, 1u32)
+    let _ = ref_up(base + I_LOCK, base + I_REFS)
+    view
+}
+
+priv fn close_window(view: u64) needs { std.Unsafe, Gui } {
+    let hwnd = peek<u64>(view + V_HWND)
+    if hwnd != 0 {
+        poke<u64>(view + V_HWND, 0u64)
+        let _ = Gui.kill_timer(hwnd, TIMER_ID)
+        let _ = Gui.destroy_window(hwnd)
+        let _ = Gui.delete_object(peek<u64>(view + V_FONT))
+    }
+}
+
+priv fn open_window(view: u64, parent: u64) -> i32 needs { std.Unsafe, Gui, ViewSlots } {
+    let proc = ViewSlots.wndproc().raw()
+    // FROM_ADDRESS | UNCHANGED_REFCOUNT: the module that holds the window procedure.
+    let _ = Gui.module_handle(0x6, proc, view + V_OUT)
+    let instance = peek<u64>(view + V_OUT)
+    put_wide("BloodVstView", view + V_CLASS, 16)
+
+    let wc = view + V_WNDCLASS
+    poke<u32>(wc, 80u32)
+    poke<u32>(wc + 4, 0x8u32) // CS_DBLCLKS
+    poke<u64>(wc + 8, proc)
+    poke<u64>(wc + 24, instance)
+    poke<u64>(wc + 40, Gui.load_cursor(0, 32512))
+    poke<u64>(wc + 64, view + V_CLASS)
+    let _ = Gui.register_class(wc) // fails harmlessly once the class exists
+
+    let base = peek<u64>(view + V_BASE)
+    let hwnd = Gui.create_window(0, view + V_CLASS, 0, 0x50000000, 0, 0, scaled(UI_WIDTH), scaled(ui_height(base)), parent, 0, instance, 0)
+    if hwnd == 0 { return INTERNAL_ERROR }
+    put_wide("Segoe UI", view + V_TEXT, 64)
+    poke<u64>(view + V_FONT, Gui.create_font(0 - scaled(15), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, view + V_TEXT))
+    poke<u64>(view + V_HWND, hwnd)
+    let _ = Gui.set_user_data(hwnd, GWLP_USERDATA, view)
+    let _ = Gui.set_timer(hwnd, TIMER_ID, 33, 0)
+    OK
+}
+
+priv fn fill(dc: u64, rect: u64, left: i32, top: i32, right: i32, bottom: i32, color: u32) needs { std.Unsafe, Gui } {
+    set_rect(rect, left, top, right, bottom)
+    let brush = Gui.solid_brush(color)
+    let _ = Gui.fill_rect(dc, rect, brush)
+    let _ = Gui.delete_object(brush)
+}
+
+priv fn paint(view: u64, hwnd: u64) needs { std.Unsafe, Gui } {
+    let base = peek<u64>(view + V_BASE)
+    let screen = Gui.begin_paint(hwnd, view + V_PAINT)
+    let width = scaled(UI_WIDTH)
+    let height = scaled(ui_height(base))
+    let dc = Gui.memory_dc(screen)
+    let bitmap = Gui.memory_bitmap(screen, width, height)
+    let old_bitmap = Gui.select_object(dc, bitmap)
+    let old_font = Gui.select_object(dc, peek<u64>(view + V_FONT))
+    let rect = view + V_RECT
+    fill(dc, rect, 0, 0, width, height, COLOR_BACK)
+    let _ = Gui.set_bk_mode(dc, 1) // TRANSPARENT
+    let _ = Gui.set_text_color(dc, COLOR_TEXT)
+
+    let left = scaled(UI_PAD)
+    let right = width - left
+    let count = param_count(base).to_i32()
+    let i: i32 = 0
+    while i < count {
+        let id = i.to_u32()
+        let at = param_addr(base + I_DESC + std.mem.size_of<PluginDesc>(), id.to_u64())
+        let p = peek<ParamDesc>(at)
+        let v = value_of(base, id)
+        poke<f32>(view + V_SHOWN + id.to_u64() * 4, v.to_f32())
+        let top = scaled(UI_PAD / 2 + i * UI_ROW)
+
+        // Name on the left (the title field sits 4 bytes into ParameterInfo), value on the right.
+        set_rect(rect, left, top, right, top + scaled(24))
+        let _ = Gui.draw_text(dc, at + 4, -1, rect, 0x824) // LEFT|VCENTER|SINGLELINE|NOPREFIX
+        let units = vst3_sys.read_utf16_ptr(std.ffi.Ptr.from_raw<u16>(at + 516), 128)
+        let number = vst3.format_fixed(p.min + v * (p.max - p.min), p.decimals)
+        put_wide("$number $units", view + V_TEXT, 64)
+        let _ = Gui.draw_text(dc, view + V_TEXT, -1, rect, 0x826) // as above, RIGHT
+
+        let mid = top + scaled(36)
+        let x = left + ((right - left).to_f64() * v).to_f32().to_i32()
+        fill(dc, rect, left, mid - scaled(3), right, mid + scaled(3), COLOR_TRACK)
+        fill(dc, rect, left, mid - scaled(3), x, mid + scaled(3), COLOR_FILL)
+        fill(dc, rect, x - scaled(4), mid - scaled(10), x + scaled(4), mid + scaled(10), COLOR_KNOB)
+        i += 1
+    }
+
+    let _ = Gui.blit(screen, 0, 0, width, height, dc, 0, 0, 0x00CC0020) // SRCCOPY
+    let _ = Gui.select_object(dc, old_font)
+    let _ = Gui.select_object(dc, old_bitmap)
+    let _ = Gui.delete_object(bitmap)
+    let _ = Gui.delete_dc(dc)
+    let _ = Gui.end_paint(hwnd, view + V_PAINT)
+}
+
+/// `IComponentHandler` slots: 3 `beginEdit`, 4 `performEdit`, 5 `endEdit`.
+priv fn gesture(base: u64, slot: u64, id: u32) needs { std.Unsafe, Host } {
+    let handler = peek<u64>(base + I_HANDLER)
+    if handler != 0 {
+        let _ = Host.edit(vfn(handler, slot), handler, id)
+    }
+}
+
+priv fn apply(view: u64, hwnd: u64, id: u32, v: f64) needs { std.Unsafe, Host, Gui } {
+    let base = peek<u64>(view + V_BASE)
+    set_value(base, id, v)
+    let handler = peek<u64>(base + I_HANDLER)
+    if handler != 0 {
+        let _ = Host.perform_edit(vfn(handler, 4), handler, id, value_of(base, id))
+    }
+    let _ = Gui.invalidate(hwnd, 0, 0)
+}
+
+priv fn low_i16(v: u64) -> i32 {
+    let w = (v & 0xFFFF).to_i64()
+    (if w >= 0x8000 { w - 0x10000 } else { w }).to_i32()
+}
+
+priv fn slide(view: u64, hwnd: u64, id: u32, x: i32) needs { std.Unsafe, Host, Gui } {
+    let left = scaled(UI_PAD)
+    let span = scaled(UI_WIDTH) - left * 2
+    apply(view, hwnd, id, (x - left).to_f64() / span.to_f64())
+}
+
+priv fn row_at(view: u64, y: i32) -> i32 needs { std.Unsafe, Gui } {
+    let offset = y - scaled(UI_PAD / 2)
+    if offset < 0 { return -1 }
+    let row = offset / scaled(UI_ROW)
+    if row < param_count(peek<u64>(view + V_BASE)).to_i32() { row } else { -1 }
+}
+
+/// Returns `true` when the message was consumed.
+priv fn handle(view: u64, hwnd: u64, msg: u32, lparam: u64) -> bool needs { std.Unsafe, Host, Gui } {
+    let drag = peek<i32>(view + V_DRAG)
+    if msg == WM_PAINT {
+        paint(view, hwnd)
+    } else if msg == WM_ERASEBKGND {
+        return true
+    } else if msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK {
+        let row = row_at(view, low_i16(lparam >> 16))
+        if row < 0 { return true }
+        let base = peek<u64>(view + V_BASE)
+        let id = row.to_u32()
+        gesture(base, 3, id)
+        if msg == WM_LBUTTONDBLCLK {
+            apply(view, hwnd, id, inst_param(base, id).info.default_normalized_value)
+            gesture(base, 5, id)
+        } else {
+            poke<i32>(view + V_DRAG, row + 1)
+            let _ = Gui.set_capture(hwnd)
+            slide(view, hwnd, id, low_i16(lparam))
+        }
+    } else if msg == WM_MOUSEMOVE && drag > 0 {
+        slide(view, hwnd, (drag - 1).to_u32(), low_i16(lparam))
+    } else if msg == WM_LBUTTONUP && drag > 0 {
+        let _ = Gui.release_capture() // ends the gesture through WM_CAPTURECHANGED
+    } else if msg == WM_CAPTURECHANGED && drag > 0 {
+        poke<i32>(view + V_DRAG, 0i32)
+        gesture(peek<u64>(view + V_BASE), 5, (drag - 1).to_u32())
+    } else if msg == WM_TIMER {
+        // Repaint when automation or a preset changed a value.
+        let base = peek<u64>(view + V_BASE)
+        for i in 0..param_count(base) {
+            if peek<f32>(view + V_SHOWN + i * 4) != value_of(base, i.to_u32()).to_f32() {
+                let _ = Gui.invalidate(hwnd, 0, 0)
+                break
+            }
+        }
+    } else {
+        return false
+    }
+    true
+}
+
+@c_fn("bvst_wndproc")
+pub fn window_proc(hwnd: u64, msg: u32, wparam: u64, lparam: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { Host, Gui } {
+            let view = Gui.user_data(hwnd, GWLP_USERDATA)
+            if view != 0 && handle(view, hwnd, msg, lparam) {
+                if msg == WM_ERASEBKGND { 1u64 } else { 0u64 }
+            } else {
+                Gui.def_window_proc(hwnd, msg, wparam, lparam)
+            }
+        }
+    }
+}
+
+@c_fn("bvst_view_qi")
+pub fn view_query(this: u64, iid: u64, out: u64) -> i32 {
+    if iid == 0 || out == 0 { return INVALID_ARGUMENT }
+    provide { std.Unsafe } {
+        provide { Win } {
+            let want = read_uid(iid)
+            if want == iid_funknown() || want == iid_iplug_view() {
+                let _ = ref_up(this + V_LOCK, this + V_REFS)
+                poke<u64>(out, this)
+                OK
+            } else {
+                poke<u64>(out, 0u64)
+                NO_INTERFACE
+            }
+        }
+    }
+}
+
+@c_fn("bvst_view_add")
+pub fn view_add_ref(this: u64) -> u32 {
+    provide { std.Unsafe } { provide { Win } { ref_up(this + V_LOCK, this + V_REFS) } }
+}
+
+@c_fn("bvst_view_rel")
+pub fn view_release(this: u64) -> u32 {
+    provide { std.Unsafe } {
+        provide { Crt, Win, Host, Gui } {
+            let left = ref_down(this + V_LOCK, this + V_REFS)
+            if left == 0 {
+                close_window(this)
+                let _ = inst_release(peek<u64>(this + V_BASE))
+                Crt.free(this)
+            }
+            left
+        }
+    }
+}
+
+/// `true` when `addr` is the C string "HWND".
+priv fn is_hwnd_type(addr: u64) -> bool needs { std.Unsafe } {
+    let want: [u8; 5] = [72, 87, 78, 68, 0]
+    if addr == 0 { return false }
+    for i in 0..5u64 {
+        if peek<u8>(addr + i) != want[i] { return false }
+    }
+    true
+}
+
+@c_fn("bvst_view_platform")
+pub fn view_is_platform_supported(this: u64, kind: u64) -> i32 {
+    provide { std.Unsafe } { if is_hwnd_type(kind) { OK } else { FALSE } }
+}
+
+@c_fn("bvst_view_attached")
+pub fn view_on_attached(this: u64, parent: u64, kind: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { Gui, ViewSlots } {
+            if parent == 0 || !is_hwnd_type(kind) { return INVALID_ARGUMENT }
+            close_window(this)
+            open_window(this, parent)
+        }
+    }
+}
+
+@c_fn("bvst_view_removed")
+pub fn view_on_removed(this: u64) -> i32 {
+    provide { std.Unsafe } { provide { Gui } { close_window(this) } }
+    OK
+}
+
+@c_fn("bvst_view_wheel")
+pub fn view_on_wheel(this: u64, distance: f32) -> i32 { FALSE }
+
+@c_fn("bvst_view_key")
+pub fn view_on_key(this: u64, key: u16, code: i16, modifiers: i16) -> i32 { FALSE }
+
+@c_fn("bvst_view_get_size")
+pub fn view_size(this: u64, out: u64) -> i32 {
+    if out == 0 { return INVALID_ARGUMENT }
+    provide { std.Unsafe } {
+        provide { Gui } {
+            set_rect(out, 0, 0, scaled(UI_WIDTH), scaled(ui_height(peek<u64>(this + V_BASE))))
+        }
+    }
+    OK
+}
+
+@c_fn("bvst_view_on_size")
+pub fn view_resized(this: u64, rect: u64) -> i32 { OK }
+
+@c_fn("bvst_view_focus")
+pub fn view_on_focus(this: u64, state: u8) -> i32 { OK }
+
+/// The view never asks for a resize, so the frame is not retained.
+@c_fn("bvst_view_set_frame")
+pub fn view_frame(this: u64, frame: u64) -> i32 { OK }
+
+@c_fn("bvst_view_can_resize")
+pub fn view_resizable(this: u64) -> i32 { FALSE }
+
+@c_fn("bvst_view_constraint")
+pub fn view_check_size(this: u64, rect: u64) -> i32 {
+    provide { std.Unsafe } { provide { Win, Crt, Host } { view_size(this, rect) } }
+}

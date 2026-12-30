@@ -1,0 +1,44 @@
+/// Windows x86-64 VST3 ABI differences (`COM_COMPATIBLE = 1`): HRESULT `tresult` values and
+/// GUID-ordered `TUID`s. Struct layouts are shared with `vst3_sys`.
+namespace vst3_win
+
+pub const OK: i32 = 0
+pub const FALSE: i32 = 1
+pub const NO_INTERFACE: i32 = -2147467262      // 0x80004002
+pub const NOT_IMPLEMENTED: i32 = -2147467263   // 0x80004001
+pub const INTERNAL_ERROR: i32 = -2147467259    // 0x80004005
+pub const INVALID_ARGUMENT: i32 = -2147024809  // 0x80070057
+pub const OUT_OF_MEMORY: i32 = -2147024882     // 0x8007000E
+
+/// A 16-byte `TUID` held as two little-endian words, exactly as it sits in memory.
+@derive(Copy, Eq)
+pub struct Uid {
+    pub lo: u64
+    pub hi: u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn swap32(x: u32) -> u32 {
+    (x >> 24) | ((x >> 8) & 0xFF00) | ((x << 8) & 0xFF0000) | (x << 24)
+}
+
+/// `INLINE_UID` as the Windows SDK lays it out: `l1` is a little-endian `u32`, `l2` is two
+/// little-endian `u16`s (high half first), and `l3`/`l4` are big-endian bytes.
+@budget(max_heap_allocs: 0)
+pub fn inline_uid(l1: u32, l2: u32, l3: u32, l4: u32) -> Uid {
+    let data23 = (l2 >> 16) | (l2 << 16)
+    Uid {
+        lo: l1.to_u64() | (data23.to_u64() << 32)
+        hi: swap32(l3).to_u64() | (swap32(l4).to_u64() << 32)
+    }
+}
+
+pub fn iid_funknown() -> Uid { inline_uid(0x00000000, 0x00000000, 0xC0000000, 0x00000046) }
+pub fn iid_iplugin_base() -> Uid { inline_uid(0x22888DDB, 0x156E45AE, 0x8358B348, 0x08190625) }
+pub fn iid_iplugin_factory() -> Uid { inline_uid(0x7A4D811C, 0x52114A1F, 0xAED9D2EE, 0x0B43BF9F) }
+pub fn iid_iplugin_factory2() -> Uid { inline_uid(0x0007B650, 0xF24B4C0B, 0xA464EDB9, 0xF00B2ABB) }
+pub fn iid_iplugin_factory3() -> Uid { inline_uid(0x4555A2AB, 0xC1234E57, 0x9B122910, 0x36878931) }
+pub fn iid_icomponent() -> Uid { inline_uid(0xE831FF31, 0xF2D54301, 0x928EBBEE, 0x25697802) }
+pub fn iid_iaudio_processor() -> Uid { inline_uid(0x42043F99, 0xB7DA453C, 0xA569E79D, 0x9AAEC33D) }
+pub fn iid_iprocess_context_requirements() -> Uid { inline_uid(0x2A654303, 0xEF764E3D, 0x95B5FE83, 0x730EF6D0) }
+pub fn iid_iedit_controller() -> Uid { inline_uid(0xDCD7BBE3, 0x7742448D, 0xA874AACC, 0x979C759E) }

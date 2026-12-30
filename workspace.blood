@@ -2,6 +2,8 @@ Workspace {
     members: [
         "packages/vst3_sys",
         "packages/vst3",
+        "packages/vst3_win",
+        "examples/blood-gain",
         "examples/little-blood-boy/dsp",
         "examples/little-blood-boy/plugin",
         "examples/little-blood-boy/wasm",

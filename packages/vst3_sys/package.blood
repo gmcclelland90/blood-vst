@@ -5,7 +5,10 @@ Package {
         symbols: [
             "vst3_host_*",
         ]
-        common: Link {
+        macos: Link {
+            c_sources: ["c_shim/vst3_host_trampolines.c"]
+        }
+        linux: Link {
             c_sources: ["c_shim/vst3_host_trampolines.c"]
         }
     }

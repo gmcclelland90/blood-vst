@@ -75,3 +75,19 @@ python3 -m http.server 8742 -d web     # Open http://localhost:8742 in Chrome/Sa
 ## License
 
 MIT
+
+## Windows (x86-64): BloodGain
+
+A pure-Blood VST3 effect for Windows, with no C or C++ wrapper. `packages/vst3_win` implements the COM objects and `examples/blood-gain` is a stereo gain plugin with a single parameter (0 to 200 %, default 100 %). The editor is a plain Win32 slider per parameter: drag to set, double-click to reset.
+
+Needs Blood 0.0.25, LLVM (clang and lld-link), and Visual Studio 2022 with the C++ workload. From an Administrator PowerShell 7:
+
+```powershell
+.\scripts\build_win.ps1
+```
+
+That installs to `C:\Program Files\Common Files\VST3\`. In FL Studio, open Options > Manage plugins > Find installed plugins, then add BloodGain to a mixer slot.
+
+Test without a DAW (Python 3.10+): `python tests\test_win_vst3.py`
+
+Limits: stereo only, 32-bit float, linear parameters. The DLL stays loaded until the host exits (Blood's Windows runtime cannot be unloaded safely), so close the DAW before reinstalling.

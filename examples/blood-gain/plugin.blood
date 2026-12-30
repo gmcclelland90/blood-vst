@@ -1,0 +1,127 @@
+/// BloodGain: a stereo gain effect. One parameter, 0..200 %, default 100 % (unity).
+namespace blood_gain
+
+extern service Dsp {
+    @c_symbol("blood_gain_process")
+    fn process_fn() -> std.ffi.CFn<fn(u64, u64, u64, u64, u32, u64, u64) -> ()>
+}
+
+extern service Module {
+    fn get_module_handle_ex(flags: u32, address: u64, @ptr mut out: [u64]) -> i32 = "GetModuleHandleExW"
+}
+
+/// `GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS`.
+priv const PIN_BY_ADDRESS: u32 = 0x5
+
+/// Keeps this DLL mapped until the host process exits. Blood's Windows runtime registers a
+/// thread-exit callback (`FlsAlloc`) that it never frees, so unloading the DLL would leave the
+/// callback pointing at unmapped code and crash the host.
+priv fn pin_module(address_inside_dll: u64) needs { Module } {
+    let handle: [u64; 1] = [0]
+    let _ = Module.get_module_handle_ex(PIN_BY_ADDRESS, address_inside_dll, mut handle)
+}
+
+/// Gain factor for a normalized parameter value: `0.5` is unity.
+@budget(max_heap_allocs: 0)
+pub fn gain_for(normalized: f32) -> f32 {
+    normalized * 2.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run(
+    in_l: u64,
+    in_r: u64,
+    out_l: u64,
+    out_r: u64,
+    frames: u64,
+    params: u64,
+    state: u64,
+) needs { std.Unsafe } {
+    if frames == 0 { return }
+    let src_l = std.ffi.Ptr.from_raw<f32>(in_l)
+    let src_r = std.ffi.Ptr.from_raw<f32>(in_r)
+    let dst_l = std.ffi.MutPtr.from_raw<f32>(out_l)
+    let dst_r = std.ffi.MutPtr.from_raw<f32>(out_r)
+
+    // state[0] is the gain reached by the previous block, state[1] marks it valid.
+    let held = std.ffi.MutPtr.from_raw<f32>(state)
+    let target = gain_for(std.ffi.Ptr.from_raw<f32>(params).read())
+    let start: f32 = if held.read_at(1) == 0.0 { target } else { held.read() }
+    // Ramp across the block so automation does not click.
+    let step: f32 = (target - start) / frames.to_u32().to_f32()
+    let gain: f32 = start
+
+    for i in 0..frames {
+        gain += step
+        // Read both inputs before writing: the host may process in place.
+        let xl: f32 = if src_l.is_null() { 0.0 } else { src_l.read_at(i) }
+        let xr: f32 = if src_r.is_null() { 0.0 } else { src_r.read_at(i) }
+        if !dst_l.is_null() { dst_l.write_at(i, xl * gain) }
+        if !dst_r.is_null() { dst_r.write_at(i, xr * gain) }
+    }
+
+    held.write(target)
+    held.write_at(1, 1.0f32)
+}
+
+@c_fn("blood_gain_process")
+pub fn process(in_l: u64, in_r: u64, out_l: u64, out_r: u64, frames: u32, params: u64, state: u64) {
+    provide { std.Unsafe } { run(in_l, in_r, out_l, out_r, frames.to_u64(), params, state) }
+}
+
+priv fn gain_param() -> vst3_win.ParamDesc {
+    let info = vst3_sys.ParameterInfo {
+        id: 0u32
+        title: [0u16; 128]
+        short_title: [0u16; 128]
+        units: [0u16; 128]
+        step_count: 0
+        default_normalized_value: 0.5
+        unit_id: 0
+        flags: vst3_sys.K_PARAM_CAN_AUTOMATE
+    }
+    vst3_sys.write_utf16_buf("Gain", mut info.title)
+    vst3_sys.write_utf16_buf("Gain", mut info.short_title)
+    vst3_sys.write_utf16_buf("%", mut info.units)
+    vst3_win.ParamDesc { info, min: 0.0, max: 200.0, decimals: 1u32 }
+}
+
+priv fn descriptor(process_fp: u64) -> vst3_win.PluginDesc {
+    // Class id: change it for any plugin derived from this one.
+    let cid = vst3_win.inline_uid(0x426C6F6F, 0x64476169, 0x6E000001, 0x56535433)
+    let d = vst3_win.PluginDesc {
+        cid_lo: cid.lo
+        cid_hi: cid.hi
+        process_fp
+        param_count: 1u32
+        name: [0u8; 64]
+        vendor: [0u8; 64]
+        url: [0u8; 256]
+        email: [0u8; 128]
+        sub_categories: [0u8; 128]
+        version: [0u8; 64]
+    }
+    vst3_sys.write_ascii_buf("BloodGain", mut d.name)
+    vst3_sys.write_ascii_buf("Blood", mut d.vendor)
+    vst3_sys.write_ascii_buf("https://github.com/gmcclelland90/blood-vst", mut d.url)
+    vst3_sys.write_ascii_buf("Fx|Stereo", mut d.sub_categories)
+    vst3_sys.write_ascii_buf("0.1.0", mut d.version)
+    d
+}
+
+// Windows VST3 module entry points.
+
+@export("InitDll")
+pub fn init_dll() -> bool { true }
+
+@export("ExitDll")
+pub fn exit_dll() -> bool { true }
+
+/// Returns a new factory reference (`0` only if allocation fails).
+@export("GetPluginFactory")
+pub fn get_plugin_factory() -> u64 {
+    let fp = provide { Dsp } { Dsp.process_fn().raw() }
+    provide { Module } { pin_module(fp) }
+    let params: [vst3_win.ParamDesc; 1] = [gain_param()]
+    provide { std.Unsafe } { provide { vst3_win.Crt, vst3_win.Slots } { vst3_win.make_factory(descriptor(fp), params) } }
+}
